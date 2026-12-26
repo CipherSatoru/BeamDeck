@@ -49,7 +49,8 @@ object GoogleDriveResolver {
     private val FILENAME_BARE_REGEX = Regex("""filename=([^;\r\n]+)""", RegexOption.IGNORE_CASE)
     private val HTML_TITLE_REGEX = Regex("""<title>([^<]+)</title>""", RegexOption.IGNORE_CASE)
     private val HTML_FILE_LINK_REGEX = Regex("""<span class=["']uc-name-size["'][^>]*><a[^>]*>([^<]+)</a>""", RegexOption.IGNORE_CASE)
-    private val EMBED_FMT_MAP_REGEX = Regex("""["']fmt_stream_map["']\s*,\s*["']([^"']+)["']""")
+    private val EMBED_FMT_MAP_REGEX = Regex("""["']fmt_stream_map["']\s*[,:]\s*["']([^"']+)["']""")
+    private val EMBED_URL_ENC_FMT_REGEX = Regex("""["']url_encoded_fmt_stream_map["']\s*[,:]\s*["']([^"']+)["']""")
 
     fun extractFileId(rawUrl: String): String? {
         val trimmed = rawUrl.trim()
@@ -66,33 +67,53 @@ object GoogleDriveResolver {
     fun isGoogleDriveUrl(rawUrl: String): Boolean = extractFileId(rawUrl) != null
 
     /**
-     * Parses Google Drive's fmt_stream_map string (e.g. "18|https://...,22|https://...,37|https://...")
-     * into ordered quality variants (1080p, 720p, 480p, 360p). Unit-testable pure function.
+     * Parses Google Drive's fmt_stream_map ("18|https://...,22|https://...,37|https://...")
+     * or url_encoded_fmt_stream_map into ordered quality variants (1080p, 720p, 480p, 360p).
      */
     internal fun parseFmtStreamMap(rawMap: String): List<DriveStreamVariant> {
         if (rawMap.isBlank()) return emptyList()
         val unescaped = rawMap
+            .replace("\\\\u003d", "=")
+            .replace("\\\\u0026", "&")
+            .replace("\\\\u0025", "%")
             .replace("\\u003d", "=")
             .replace("\\u0026", "&")
             .replace("\\u0025", "%")
             .replace("\\/", "/")
+            .replace("&amp;", "&")
         val seen = LinkedHashSet<String>()
         val result = ArrayList<DriveStreamVariant>()
-        for (entry in unescaped.split(',')) {
-            val sep = entry.indexOf('|')
-            if (sep <= 0) continue
-            val itag = entry.substring(0, sep).trim()
-            val url = entry.substring(sep + 1).trim()
-            if (!url.startsWith("http://") && !url.startsWith("https://")) continue
-            val (label, height) = when (itag) {
+
+        fun addItag(itag: String, rawUrl: String) {
+            val url = rawUrl.trim()
+            if (!url.startsWith("http://") && !url.startsWith("https://")) return
+            val (label, height) = when (itag.trim()) {
+                "38" -> "1440p" to 1440
                 "37" -> "1080p" to 1080
                 "22" -> "720p" to 720
                 "59" -> "480p" to 480
                 "18" -> "360p" to 360
-                else -> continue
+                else -> return
             }
             if (seen.add(label)) {
                 result.add(DriveStreamVariant(id = label, label = label, height = height, url = url))
+            }
+        }
+
+        for (entry in unescaped.split(',')) {
+            val sep = entry.indexOf('|')
+            if (sep > 0) {
+                addItag(entry.substring(0, sep), entry.substring(sep + 1))
+            } else if (entry.contains("url=") && entry.contains("itag=")) {
+                val kv = entry.split('&').associate { pair ->
+                    val eq = pair.indexOf('=')
+                    if (eq > 0) pair.substring(0, eq) to runCatching {
+                        URLDecoder.decode(pair.substring(eq + 1), "UTF-8")
+                    }.getOrDefault("") else pair to ""
+                }
+                val itag = kv["itag"].orEmpty()
+                val url = kv["url"].orEmpty()
+                if (itag.isNotEmpty() && url.isNotEmpty()) addItag(itag, url)
             }
         }
         return result.sortedByDescending { it.height }
@@ -252,14 +273,54 @@ object GoogleDriveResolver {
         )
     }
 
+    private data class SmallTextResponse(val code: Int, val finalUrl: String, val body: String)
+
     private fun probeTranscodedVariants(
         fileId: String,
         cookieJar: MutableMap<String, String>
     ): Pair<List<DriveStreamVariant>, String?> {
-        // Attempt A: get_video_info endpoint (lightweight, fast)
-        runCatching {
-            val body = fetchSmallText("https://drive.google.com/get_video_info?docid=$fileId", cookieJar, 65536, 2_500)
-            if (body.contains("fmt_stream_map=")) {
+        // Attempt A: /file/d/<ID>/preview (compact player page — embeds fmt_stream_map & sets DRIVE_STREAM cookie!)
+        for (pageUrl in listOf(
+            "https://drive.google.com/file/d/$fileId/preview",
+            "https://drive.google.com/file/d/$fileId/view"
+        )) {
+            val resp = runCatching {
+                val maxChars = if (pageUrl.endsWith("/preview")) 262_144 else 425_984
+                fetchSmallText(pageUrl, cookieJar, maxChars, 3_200)
+            }.getOrNull() ?: continue
+            // Early-exit on private / missing files so we don't waste 8s probing 3 more endpoints
+            if (resp.code == 401 || resp.code == 403 || resp.code == 404 ||
+                resp.finalUrl.contains("accounts.google.com", ignoreCase = true)
+            ) {
+                return emptyList<DriveStreamVariant>() to null
+            }
+            val html = resp.body
+            if (html.isNotEmpty()) {
+                val rawMap = EMBED_FMT_MAP_REGEX.find(html)?.groupValues?.getOrNull(1)
+                    ?: EMBED_URL_ENC_FMT_REGEX.find(html)?.groupValues?.getOrNull(1)
+                if (!rawMap.isNullOrBlank()) {
+                    val parsed = parseFmtStreamMap(rawMap)
+                    if (parsed.isNotEmpty()) {
+                        val title = HTML_TITLE_REGEX.find(html)?.groupValues?.getOrNull(1)
+                            ?.replace(" - Google Drive", "", ignoreCase = true)
+                            ?.trim()
+                            ?.takeIf { it.isNotBlank() && !it.equals("Google Drive", ignoreCase = true) }
+                        return parsed to title
+                    }
+                }
+            }
+        }
+
+        // Attempt B: get_video_info endpoints (drive.google.com & docs.google.com)
+        for (infoUrl in listOf(
+            "https://drive.google.com/get_video_info?docid=$fileId",
+            "https://docs.google.com/get_video_info?docid=$fileId"
+        )) {
+            val resp = runCatching {
+                fetchSmallText(infoUrl, cookieJar, 98_304, 2_500)
+            }.getOrNull() ?: continue
+            val body = resp.body
+            if (body.contains("fmt_stream_map=") || body.contains("url_encoded_fmt_stream_map=")) {
                 val kv = body.split('&').associate { pair ->
                     val eq = pair.indexOf('=')
                     if (eq > 0) pair.substring(0, eq) to runCatching {
@@ -267,25 +328,9 @@ object GoogleDriveResolver {
                     }.getOrDefault("") else pair to ""
                 }
                 val title = kv["title"]?.takeIf { it.isNotBlank() }
-                val map = kv["fmt_stream_map"].orEmpty()
+                val map = kv["fmt_stream_map"].orEmpty().ifBlank { kv["url_encoded_fmt_stream_map"].orEmpty() }
                 val parsed = parseFmtStreamMap(map)
                 if (parsed.isNotEmpty()) return parsed to title
-            }
-        }
-
-        // Attempt B: embedded fmt_stream_map inside /file/d/<ID>/view page
-        runCatching {
-            val html = fetchSmallText("https://drive.google.com/file/d/$fileId/view", cookieJar, 196608, 3_000)
-            val m = EMBED_FMT_MAP_REGEX.find(html)
-            if (m != null) {
-                val parsed = parseFmtStreamMap(m.groupValues[1])
-                if (parsed.isNotEmpty()) {
-                    val title = HTML_TITLE_REGEX.find(html)?.groupValues?.getOrNull(1)
-                        ?.replace(" - Google Drive", "", ignoreCase = true)
-                        ?.trim()
-                        ?.takeIf { it.isNotBlank() }
-                    return parsed to title
-                }
             }
         }
         return emptyList<DriveStreamVariant>() to null
@@ -296,7 +341,7 @@ object GoogleDriveResolver {
         cookieJar: MutableMap<String, String>,
         maxChars: Int,
         timeoutMs: Int
-    ): String {
+    ): SmallTextResponse {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -309,9 +354,10 @@ object GoogleDriveResolver {
                 if (cookieStr.isNotEmpty()) setRequestProperty("Cookie", cookieStr)
             }
             val code = conn.responseCode
+            val finalUrl = conn.url?.toString().orEmpty()
             collectCookies(conn, cookieJar)
-            if (code !in 200..299) return ""
-            conn.inputStream.bufferedReader().use { r ->
+            if (code !in 200..299) return SmallTextResponse(code, finalUrl, "")
+            val body = conn.inputStream.bufferedReader().use { r ->
                 val buf = CharArray(maxChars)
                 var total = 0
                 while (total < buf.size) {
@@ -321,6 +367,7 @@ object GoogleDriveResolver {
                 }
                 if (total > 0) String(buf, 0, total) else ""
             }
+            SmallTextResponse(code, finalUrl, body)
         } finally {
             runCatching { conn?.disconnect() }
         }

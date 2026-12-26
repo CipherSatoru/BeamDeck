@@ -20,6 +20,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -28,11 +29,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -55,6 +58,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -132,13 +136,21 @@ class TvCastPlayerActivity : ComponentActivity() {
 
     private var selectedQuality by mutableStateOf("Auto")
     private var availableQualities by mutableStateOf<List<String>>(listOf("Auto"))
+    private var bufferMode by mutableStateOf("STANDARD")
     private var showQualityPicker by mutableStateOf(false)
     private var activeDriveVariants: List<DriveStreamVariant> = emptyList()
     private var activeDriveHeaders: Map<String, String> = emptyMap()
     private var activeDriveVariantId: String? = null
+    private var activeStreamUrl: String? = null
+    private var activeCacheKey: String? = null
+    private var activeRequestHeaders: Map<String, String> = emptyMap()
+    private var activeMediaType: CastMediaType = CastMediaType.VIDEO
+    private var activeInternetMode: Boolean = false
     private val failedDriveVariantIds = HashSet<String>()
     private val rebufferTimestamps = ArrayList<Long>()
     private var lastUserSeekMs: Long = 0L
+    private var cachedContiguousEndMs: Long = 0L
+    private var cacheSizeMb by mutableLongStateOf(0L)
 
     private var showOsd by mutableStateOf(true)
     private var showTechInfo by mutableStateOf(false)
@@ -155,7 +167,13 @@ class TvCastPlayerActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemBars()
+        bufferMode = com.beamdeck.app.BeamDeckApp.instance.prefs.streamBufferMode
         TvBridgeBus.updateState { it.copy(pendingCastLaunchSeq = 0L) }
+
+        // Pre-warm on-disk SimpleCache off the Main Thread so TV eMMC SQLite init never blocks UI
+        lifecycleScope.launch(Dispatchers.IO) {
+            VideoCacheStore.getOrCreate(applicationContext)
+        }
 
         if (TvBridgeBus.latestCastQueue.isNotEmpty()) {
             queue = TvBridgeBus.latestCastQueue.toList()
@@ -172,10 +190,26 @@ class TvCastPlayerActivity : ComponentActivity() {
             while (isActive) {
                 val player = exoPlayer
                 if (player != null) {
-                    positionMs = player.currentPosition.coerceAtLeast(0L)
-                    bufferedPositionMs = player.bufferedPosition.coerceAtLeast(positionMs)
-                    durationMs = player.duration.coerceAtLeast(0L)
+                    val cur = player.currentPosition.coerceAtLeast(0L)
+                    val dur = player.duration.coerceAtLeast(0L)
+                    val rawBuf = player.bufferedPosition.coerceAtLeast(cur)
+                    if (isNetworkStream && VideoCacheStore.isReady() && cur <= cachedContiguousEndMs + 15_000L && rawBuf > cachedContiguousEndMs) {
+                        cachedContiguousEndMs = rawBuf
+                    }
+                    val effectiveBuf = if (isNetworkStream && VideoCacheStore.isReady() && cur <= cachedContiguousEndMs) {
+                        maxOf(rawBuf, cachedContiguousEndMs)
+                    } else {
+                        rawBuf
+                    }
+                    positionMs = cur
+                    bufferedPositionMs = if (dur > 0L) effectiveBuf.coerceIn(cur, dur) else effectiveBuf
+                    durationMs = dur
                     isPlaying = player.isPlaying
+                }
+                if (showTechInfo && VideoCacheStore.isReady()) {
+                    cacheSizeMb = withContext(Dispatchers.IO) {
+                        VideoCacheStore.cachedBytes() / (1024L * 1024L)
+                    }
                 }
                 publishCastState()
                 delay(500L)
@@ -195,6 +229,8 @@ class TvCastPlayerActivity : ComponentActivity() {
                     resizeModeIndex = resizeModeIndex,
                     selectedQuality = selectedQuality,
                     availableQualities = availableQualities,
+                    bufferMode = bufferMode,
+                    cacheSizeMb = cacheSizeMb,
                     showQualityPicker = showQualityPicker,
                     loadingStatusText = loadingStatusText,
                     exoPlayer = exoPlayer,
@@ -217,6 +253,10 @@ class TvCastPlayerActivity : ComponentActivity() {
                     onSelectQuality = { q ->
                         showQualityPicker = false
                         applyQualitySelection(q)
+                    },
+                    onSelectBufferMode = { mode ->
+                        showQualityPicker = false
+                        applyBufferMode(mode)
                     },
                     onDismissQualityPicker = {
                         showQualityPicker = false
@@ -389,7 +429,7 @@ class TvCastPlayerActivity : ComponentActivity() {
                 return true
             }
             KeyEvent.KEYCODE_DPAD_DOWN -> {
-                if (current?.mediaType == CastMediaType.VIDEO && availableQualities.size > 1) {
+                if (current?.mediaType == CastMediaType.VIDEO) {
                     showQualityPicker = true
                     osdHideJob?.cancel()
                 } else {
@@ -453,6 +493,10 @@ class TvCastPlayerActivity : ComponentActivity() {
                         applyQualitySelection(target)
                         revealOsd()
                     }
+                    "SET_BUFFER_MODE" -> {
+                        applyBufferMode(cmd.stringValue)
+                        revealOsd()
+                    }
                     "SUBTITLE_CYCLE" -> { toggleSubtitles(); revealOsd() }
                     "INFO_TOGGLE" -> { showTechInfo = !showTechInfo; revealOsd() }
                     "SLIDESHOW_TOGGLE" -> { toggleSlideshow(); revealOsd() }
@@ -497,14 +541,15 @@ class TvCastPlayerActivity : ComponentActivity() {
         showQualityPicker = false
         isGoogleDriveSource = GoogleDriveResolver.isGoogleDriveUrl(entry.url)
         isNetworkStream = isGoogleDriveSource || !isLocalLanUrl(entry.url)
-        selectedQuality = "Auto"
-        availableQualities = listOf("Auto")
+        selectedQuality = if (isNetworkStream) "Auto" else "Original"
+        availableQualities = if (isNetworkStream) listOf("Auto") else listOf("Original")
         activeDriveVariants = emptyList()
         activeDriveHeaders = emptyMap()
         activeDriveVariantId = null
         failedDriveVariantIds.clear()
         rebufferTimestamps.clear()
         lastUserSeekMs = 0L
+        cachedContiguousEndMs = 0L
         videoWidth = 0
         videoHeight = 0
         videoCodec = ""
@@ -535,7 +580,10 @@ class TvCastPlayerActivity : ComponentActivity() {
         if (isGoogleDriveSource) {
             loadingStatusText = "Preparing Google Drive video & quality options…"
             resolveJob = lifecycleScope.launch {
-                val res = withContext(Dispatchers.IO) { GoogleDriveResolver.resolve(entry.url) }
+                val res = withContext(Dispatchers.IO) {
+                    VideoCacheStore.getOrCreate(applicationContext)
+                    GoogleDriveResolver.resolve(entry.url)
+                }
                 when (res) {
                     is GoogleDriveResolveResult.Success -> {
                         loadingStatusText = null
@@ -560,7 +608,8 @@ class TvCastPlayerActivity : ComponentActivity() {
                             mediaType = entry.mediaType,
                             requestHeaders = res.media.headers,
                             resumeMs = resumeMs,
-                            internetMode = true
+                            internetMode = true,
+                            cacheKey = computeCacheKey(entry.url, initialVariant?.url ?: res.media.streamUrl, initialVariant?.id, true)
                         )
                     }
                     is GoogleDriveResolveResult.Failure -> {
@@ -574,13 +623,87 @@ class TvCastPlayerActivity : ComponentActivity() {
             return
         }
 
+        if (isNetworkStream && !VideoCacheStore.isReady()) {
+            resolveJob = lifecycleScope.launch {
+                withContext(Dispatchers.IO) {
+                    VideoCacheStore.getOrCreate(applicationContext)
+                }
+                startExoPlayer(
+                    streamUrl = entry.url,
+                    mediaType = entry.mediaType,
+                    requestHeaders = emptyMap(),
+                    resumeMs = resumeMs,
+                    internetMode = true,
+                    cacheKey = computeCacheKey(entry.url, entry.url, null, true)
+                )
+            }
+            return
+        }
+
         startExoPlayer(
             streamUrl = entry.url,
             mediaType = entry.mediaType,
             requestHeaders = emptyMap(),
             resumeMs = resumeMs,
-            internetMode = isNetworkStream
+            internetMode = isNetworkStream,
+            cacheKey = computeCacheKey(entry.url, entry.url, null, isNetworkStream)
         )
+    }
+
+    private fun computeCacheKey(sourceUrl: String, resolvedStreamUrl: String, variantId: String?, internetMode: Boolean): String? {
+        if (!internetMode) return null
+        val lower = resolvedStreamUrl.lowercase()
+        // Let Media3 cache individual HLS/DASH segments by segment URI instead of pinning a single manifest key
+        if (lower.contains(".m3u8") || lower.contains(".mpd")) return null
+        val driveId = GoogleDriveResolver.extractFileId(sourceUrl)
+        if (!driveId.isNullOrBlank()) {
+            return "gdrive_${driveId}_${variantId ?: "orig"}"
+        }
+        val proxyMatch = Regex("""/drive/[^/]+/([A-Za-z0-9_-]{10,})""").find(sourceUrl)
+        if (proxyMatch != null) {
+            return "gdrive_proxy_${proxyMatch.groupValues[1]}"
+        }
+        return "stream_${resolvedStreamUrl.hashCode()}"
+    }
+
+    private fun normalizeBufferMode(mode: String): String = when (mode.trim().uppercase()) {
+        "ANTI_BUFFER" -> "ANTI_BUFFER"
+        "FAST_START" -> "FAST_START"
+        else -> "STANDARD"
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun applyBufferMode(rawMode: String) {
+        val target = normalizeBufferMode(rawMode)
+        com.beamdeck.app.BeamDeckApp.instance.prefs.streamBufferMode = target
+        val changed = bufferMode != target
+        bufferMode = target
+        if (!changed) {
+            publishCastState()
+            return
+        }
+        val url = activeStreamUrl
+        if (url != null && exoPlayer != null) {
+            val resumePos = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: lastSavedPosMs
+            val headers = activeRequestHeaders
+            val type = activeMediaType
+            val net = activeInternetMode
+            val key = activeCacheKey
+            lifecycleScope.launch {
+                releasePlayer()
+                isBuffering = true
+                startExoPlayer(
+                    streamUrl = url,
+                    mediaType = type,
+                    requestHeaders = headers,
+                    resumeMs = resumePos,
+                    internetMode = net,
+                    cacheKey = key
+                )
+            }
+        } else {
+            publishCastState()
+        }
     }
 
     private fun pickAutoDriveVariant(variants: List<DriveStreamVariant>): DriveStreamVariant? {
@@ -616,6 +739,7 @@ class TvCastPlayerActivity : ComponentActivity() {
                 val resumePos = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: lastSavedPosMs
                 activeDriveVariantId = targetVariant.id
                 rebufferTimestamps.clear()
+                cachedContiguousEndMs = 0L
                 releasePlayer()
                 isBuffering = true
                 startExoPlayer(
@@ -623,7 +747,8 @@ class TvCastPlayerActivity : ComponentActivity() {
                     mediaType = current.mediaType,
                     requestHeaders = activeDriveHeaders,
                     resumeMs = resumePos,
-                    internetMode = true
+                    internetMode = true,
+                    cacheKey = computeCacheKey(current.url, targetVariant.url, targetVariant.id, true)
                 )
             }
             publishCastState()
@@ -665,6 +790,7 @@ class TvCastPlayerActivity : ComponentActivity() {
         } else null
         if (lower != null) {
             rebufferTimestamps.clear()
+            cachedContiguousEndMs = 0L
             val resumePos = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: lastSavedPosMs
             val current = queue.getOrNull(currentIndex) ?: return
             activeDriveVariantId = lower.id
@@ -677,7 +803,8 @@ class TvCastPlayerActivity : ComponentActivity() {
                     mediaType = current.mediaType,
                     requestHeaders = activeDriveHeaders,
                     resumeMs = resumePos,
-                    internetMode = true
+                    internetMode = true,
+                    cacheKey = computeCacheKey(current.url, lower.url, lower.id, true)
                 )
             }
         }
@@ -689,25 +816,42 @@ class TvCastPlayerActivity : ComponentActivity() {
         mediaType: CastMediaType,
         requestHeaders: Map<String, String>,
         resumeMs: Long,
-        internetMode: Boolean
+        internetMode: Boolean,
+        cacheKey: String? = null
     ) {
+        activeStreamUrl = streamUrl
+        activeCacheKey = cacheKey
+        activeRequestHeaders = requestHeaders
+        activeMediaType = mediaType
+        activeInternetMode = internetMode
+
         val lowRam = isLowRamTv()
         val targetBufferBytes = when {
             lowRam -> 24 * 1024 * 1024
-            internetMode -> 72 * 1024 * 1024
+            internetMode -> 80 * 1024 * 1024
             else -> 64 * 1024 * 1024
         }
+        // Keep RAM back-buffer modest so forward buffer never starves on 1 GB TVs;
+        // 180-360 MB persistent on-disk SimpleCache handles instant multi-minute rewind!
+        val backBufferMs = if (lowRam) 8_000 else 15_000
 
-        // Deep YouTube-style lookahead buffering for internet/Drive links (eliminates micro-stutter loops!)
+        // Anti-stutter YouTube-style buffering + modest RAM back-buffer + disk cache
         val loadControl = if (internetMode) {
+            val (minMs, maxMs, startMs, rebufMs) = when (bufferMode) {
+                "ANTI_BUFFER" -> intArrayOf(45_000, 120_000, 6_000, 15_000)
+                "FAST_START" -> intArrayOf(12_000, 50_000, 2_000, 5_000)
+                else -> intArrayOf(25_000, 90_000, 4_000, 10_000)
+            }
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(15_000, 50_000, 2_500, 5_000)
+                .setBufferDurationsMs(minMs, maxMs, startMs, rebufMs)
+                .setBackBuffer(backBufferMs, false)
                 .setTargetBufferBytes(targetBufferBytes)
                 .setPrioritizeTimeOverSizeThresholds(false)
                 .build()
         } else {
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(3_000, 20_000, 600, 1_200)
+                .setBufferDurationsMs(6_000, 30_000, 1_000, 2_000)
+                .setBackBuffer(backBufferMs, false)
                 .setTargetBufferBytes(targetBufferBytes)
                 .setPrioritizeTimeOverSizeThresholds(false)
                 .build()
@@ -735,8 +879,15 @@ class TvCastPlayerActivity : ComponentActivity() {
                 }
             }
 
+        // Persistent on-disk SimpleCache (already pre-warmed on Dispatchers.IO; zero main-thread I/O)
+        val dataSourceFactory = if (internetMode) {
+            VideoCacheStore.wrapDataSourceFactoryIfReady(httpFactory)
+        } else {
+            httpFactory
+        }
+
         val mediaSourceFactory = DefaultMediaSourceFactory(this)
-            .setDataSourceFactory(httpFactory)
+            .setDataSourceFactory(dataSourceFactory)
             .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(if (internetMode) 6 else 3))
 
         val audioAttrs = AudioAttributes.Builder()
@@ -817,14 +968,23 @@ class TvCastPlayerActivity : ComponentActivity() {
                     val orig = activeDriveVariants.firstOrNull { it.id == "Original" }
                     if (orig != null) {
                         activeDriveVariantId = orig.id
+                        cachedContiguousEndMs = 0L
                         if (!selectedQuality.equals("Auto", ignoreCase = true)) {
                             selectedQuality = orig.label
                         }
                         val pos = player.currentPosition.coerceAtLeast(0L)
+                        val curUrl = queue.getOrNull(currentIndex)?.url.orEmpty()
                         lifecycleScope.launch {
                             releasePlayer()
                             isBuffering = true
-                            startExoPlayer(orig.url, mediaType, activeDriveHeaders, pos, internetMode = true)
+                            startExoPlayer(
+                                streamUrl = orig.url,
+                                mediaType = mediaType,
+                                requestHeaders = activeDriveHeaders,
+                                resumeMs = pos,
+                                internetMode = true,
+                                cacheKey = computeCacheKey(curUrl, orig.url, orig.id, true)
+                            )
                         }
                         return
                     }
@@ -840,7 +1000,15 @@ class TvCastPlayerActivity : ComponentActivity() {
         })
 
         exoPlayer = player
-        player.setMediaItem(MediaItem.fromUri(streamUrl))
+        val mediaItem = MediaItem.Builder()
+            .setUri(streamUrl)
+            .apply {
+                if (!cacheKey.isNullOrBlank()) {
+                    setCustomCacheKey(cacheKey)
+                }
+            }
+            .build()
+        player.setMediaItem(mediaItem)
         if (resumeMs > 0L) player.seekTo(resumeMs)
         player.prepare()
         player.playWhenReady = true
@@ -965,6 +1133,7 @@ class TvCastPlayerActivity : ComponentActivity() {
                     slideshowActive = slideshowActive,
                     selectedQuality = selectedQuality,
                     availableQualities = availableQualities,
+                    bufferMode = bufferMode,
                     isNetworkStream = isNetworkStream,
                     errorMessage = errorMessage
                 )
@@ -1012,6 +1181,8 @@ private fun CastPlayerScreen(
     resizeModeIndex: Int,
     selectedQuality: String,
     availableQualities: List<String>,
+    bufferMode: String,
+    cacheSizeMb: Long,
     showQualityPicker: Boolean,
     loadingStatusText: String?,
     exoPlayer: ExoPlayer?,
@@ -1032,6 +1203,7 @@ private fun CastPlayerScreen(
     slideshowActive: Boolean,
     errorMessage: String?,
     onSelectQuality: (String) -> Unit,
+    onSelectBufferMode: (String) -> Unit,
     onDismissQualityPicker: () -> Unit,
     onRetry: () -> Unit,
     onClose: () -> Unit
@@ -1042,9 +1214,14 @@ private fun CastPlayerScreen(
         else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
     }
     val aspectLabel = when (resizeModeIndex) {
-        1 -> "Fill Screen"
-        2 -> "Stretch 16:9"
-        else -> "Original Fit"
+        1 -> "Fill"
+        2 -> "Stretch"
+        else -> "Fit"
+    }
+    val bufferShortLabel = when (bufferMode) {
+        "ANTI_BUFFER" -> "Max Buffer"
+        "FAST_START" -> "Fast Start"
+        else -> "Smooth"
     }
 
     Box(
@@ -1151,11 +1328,21 @@ private fun CastPlayerScreen(
             }
         }
 
-        // 10-Foot D-Pad Focusable Quality Picker Overlay (540dp-safe scrollable + 5% vertical overscan)
+        // 10-Foot D-Pad Focusable Quality & Buffering Picker Overlay (always accessible via Down key!)
         if (showQualityPicker && errorMessage == null) {
             val firstFocus = remember { FocusRequester() }
             LaunchedEffect(Unit) {
                 runCatching { firstFocus.requestFocus() }
+            }
+            val displayQualities = remember(availableQualities) {
+                if (availableQualities.isEmpty()) listOf("Original") else availableQualities
+            }
+            val bufferOptions = remember {
+                listOf(
+                    Triple("STANDARD", "Standard (Smooth)", "25–90s lookahead + disk cache"),
+                    Triple("ANTI_BUFFER", "Max Anti-Buffer", "45–120s cushion for slower Wi-Fi"),
+                    Triple("FAST_START", "Fast Start", "Starts quickest on fast Wi-Fi")
+                )
             }
             Box(
                 modifier = Modifier
@@ -1166,24 +1353,38 @@ private fun CastPlayerScreen(
             ) {
                 Column(
                     modifier = Modifier
-                        .width(420.dp)
+                        .width(460.dp)
                         .clip(RoundedCornerShape(16.dp))
                         .background(BeamColors.Surface1)
                         .border(1.dp, BeamColors.Surface3, RoundedCornerShape(16.dp))
                         .padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("Video Quality", color = BeamColors.InkPrimary, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
-                    Text("Pick Auto for smooth playback or choose a fixed resolution.", color = BeamColors.InkSecondary, fontSize = 16.sp)
+                    Text(
+                        text = "Quality & Buffering",
+                        color = BeamColors.InkPrimary,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
                     androidx.compose.foundation.lazy.LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f, fill = false),
+                        contentPadding = PaddingValues(6.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(availableQualities.size) { idx ->
-                            val q = availableQualities[idx]
-                            val isSel = q.equals(selectedQuality, ignoreCase = true)
+                        item {
+                            Text(
+                                text = "Video Quality",
+                                color = BeamColors.InkSecondary,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        items(displayQualities.size) { idx ->
+                            val q = displayQualities[idx]
+                            val isSel = q.equals(selectedQuality, ignoreCase = true) ||
+                                (displayQualities.size == 1 && idx == 0)
                             TvFocusableSurface(
                                 onClick = { onSelectQuality(q) },
                                 selected = isSel,
@@ -1198,13 +1399,76 @@ private fun CastPlayerScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
+                                    val label = when {
+                                        q.equals("Auto", ignoreCase = true) && height > 0 -> "Auto (${height}p)"
+                                        q.equals("Original", ignoreCase = true) && height > 0 -> "Original (${height}p)"
+                                        else -> q
+                                    }
                                     Text(
-                                        text = if (q == "Auto" && height > 0) "Auto (${height}p)" else q,
+                                        text = label,
                                         color = if (isSel && !isFocused) BeamColors.Accent else BeamColors.InkPrimary,
                                         fontSize = 18.sp,
                                         fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium
                                     )
                                     if (isSel) {
+                                        Text(
+                                            text = "Active",
+                                            color = if (isFocused) BeamColors.InkPrimary else BeamColors.Accent,
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (displayQualities.size <= 1) {
+                            item {
+                                Text(
+                                    text = "This file only provides one resolution. Use Max Anti-Buffer below if playback pauses.",
+                                    color = BeamColors.InkSecondary,
+                                    fontSize = 16.sp
+                                )
+                            }
+                        }
+                        item {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "Buffering Mode (Disk Cache On)",
+                                color = BeamColors.InkSecondary,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        items(bufferOptions.size) { idx ->
+                            val (modeKey, modeTitle, modeSub) = bufferOptions[idx]
+                            val isSel = bufferMode.equals(modeKey, ignoreCase = true)
+                            TvFocusableSurface(
+                                onClick = { onSelectBufferMode(modeKey) },
+                                selected = isSel,
+                                defaultFill = BeamColors.Surface2,
+                                contentPadding = 11.dp,
+                                modifier = Modifier.fillMaxWidth()
+                            ) { isFocused ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = modeTitle,
+                                            color = if (isSel && !isFocused) BeamColors.Accent else BeamColors.InkPrimary,
+                                            fontSize = 18.sp,
+                                            fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium
+                                        )
+                                        Text(
+                                            text = modeSub,
+                                            color = if (isFocused) BeamColors.InkPrimary.copy(alpha = 0.88f) else BeamColors.InkSecondary,
+                                            fontSize = 16.sp
+                                        )
+                                    }
+                                    if (isSel) {
+                                        Spacer(Modifier.width(8.dp))
                                         Text(
                                             text = "Active",
                                             color = if (isFocused) BeamColors.InkPrimary else BeamColors.Accent,
@@ -1222,13 +1486,18 @@ private fun CastPlayerScreen(
                         contentPadding = 11.dp,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Close", color = BeamColors.InkPrimary, fontSize = 16.sp)
+                        Text(
+                            text = "Close",
+                            color = BeamColors.InkPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Medium
+                        )
                     }
                 }
             }
         }
 
-        // TV-remote focusable Error Recovery Overlay with auto-focus on Try Again
+        // TV-remote focusable Error Recovery Overlay with auto-focus on Try Again (5% overscan safe)
         if (errorMessage != null) {
             val retryFocus = remember { FocusRequester() }
             LaunchedEffect(errorMessage) {
@@ -1237,16 +1506,18 @@ private fun CastPlayerScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(BeamColors.Canvas.copy(alpha = 0.92f)),
+                    .background(BeamColors.Canvas.copy(alpha = 0.92f))
+                    .padding(horizontal = 48.dp, vertical = 28.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
                     modifier = Modifier
-                        .width(560.dp)
+                        .widthIn(max = 520.dp)
+                        .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
                         .background(BeamColors.Surface1)
                         .border(1.dp, BeamColors.Surface3, RoundedCornerShape(16.dp))
-                        .padding(32.dp),
+                        .padding(28.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp)
                 ) {
                     Text("Unable to Play", color = BeamColors.InkPrimary, fontSize = 26.sp, fontWeight = FontWeight.SemiBold)
@@ -1270,14 +1541,19 @@ private fun CastPlayerScreen(
                             defaultFill = BeamColors.Surface2,
                             contentPadding = 16.dp
                         ) {
-                            Text("Close", color = BeamColors.InkPrimary, fontSize = 18.sp, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = "Close",
+                                color = BeamColors.InkPrimary,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Medium
+                            )
                         }
                     }
                 }
             }
         }
 
-        // Calm Cinema OSD (5% overscan safe padding: 48dp H / 28dp V) with YouTube-style buffered progress bar
+        // YouTube-style Cinema OSD (5% overscan safe padding: 48dp H / 28dp V)
         if (showOsd && !showQualityPicker && errorMessage == null && entry != null) {
             Column(
                 modifier = Modifier
@@ -1287,7 +1563,7 @@ private fun CastPlayerScreen(
                     .clip(RoundedCornerShape(16.dp))
                     .background(BeamColors.Surface1.copy(alpha = 0.94f))
                     .border(1.dp, BeamColors.Surface3, RoundedCornerShape(16.dp))
-                    .padding(24.dp),
+                    .padding(horizontal = 24.dp, vertical = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Row(
@@ -1315,7 +1591,7 @@ private fun CastPlayerScreen(
                     }
                     Spacer(Modifier.width(12.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (entry.mediaType == CastMediaType.VIDEO) {
+                        if (isNetworkStream && bufferMode != "STANDARD") {
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(999.dp))
@@ -1323,7 +1599,7 @@ private fun CastPlayerScreen(
                                     .padding(horizontal = 12.dp, vertical = 6.dp)
                             ) {
                                 Text(
-                                    text = aspectLabel,
+                                    text = bufferShortLabel,
                                     color = BeamColors.InkPrimary,
                                     fontSize = 16.sp,
                                     fontWeight = FontWeight.Medium
@@ -1369,41 +1645,41 @@ private fun CastPlayerScreen(
                 if (showTechInfo && width > 0) {
                     val aheadSec = ((bufferedPositionMs - positionMs).coerceAtLeast(0L) / 1000L)
                     Text(
-                        text = "Technical: ${width}×${height} · ${codec.ifBlank { "Hardware" }}" +
+                        text = "Stats: ${width}×${height} · ${codec.ifBlank { "Hardware" }}" +
                             (if (bitrateKbps > 0) " · ${"%.1f".format(bitrateKbps / 1000.0)} Mbps" else "") +
-                            " · Loaded +${aheadSec}s",
+                            " · +${aheadSec}s · ${cacheSizeMb}MB cache",
                         color = BeamColors.InkSecondary,
                         fontSize = 16.sp,
                         fontFamily = FontFamily.Monospace
                     )
                 }
 
-                // YouTube-style Dual-Layer Buffered Progress Bar
+                // YouTube-style Progress Bar: dark translucent rail + FAINT WHITE LOADED LINE + vermilion played bar
                 if (durationMs > 0L) {
                     val playedFraction = (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
                     val bufferedFraction = (bufferedPositionMs.toFloat() / durationMs.toFloat()).coerceIn(playedFraction, 1f)
                     val aheadSec = ((bufferedPositionMs - positionMs).coerceAtLeast(0L) / 1000L)
-                    val trackBaseColor = BeamColors.Surface3
-                    val trackLoadedColor = BeamColors.InkSecondary.copy(alpha = 0.58f)
+                    val trackBaseColor = Color.White.copy(alpha = 0.20f)
+                    val trackLoadedColor = Color.White.copy(alpha = 0.58f)
                     val trackPlayedColor = BeamColors.Accent
 
                     Canvas(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(16.dp)
+                            .height(22.dp)
                     ) {
-                        val barH = 7.dp.toPx()
+                        val barH = 8.dp.toPx()
                         val barTop = (size.height - barH) / 2f
                         val radius = CornerRadius(barH / 2f, barH / 2f)
 
-                        // 1. Base Track
+                        // 1. Base Track (subtle translucent rail)
                         drawRoundRect(
                             color = trackBaseColor,
                             topLeft = Offset(0f, barTop),
                             size = Size(size.width, barH),
                             cornerRadius = radius
                         )
-                        // 2. Loaded / Buffered Segment (YouTube light-grey bar)
+                        // 2. Loaded / Buffered Segment (YouTube faint white line)
                         if (bufferedFraction > 0f) {
                             drawRoundRect(
                                 color = trackLoadedColor,
@@ -1421,12 +1697,20 @@ private fun CastPlayerScreen(
                                 cornerRadius = radius
                             )
                         }
-                        // 4. Playhead Dot
-                        val knobX = (size.width * playedFraction).coerceIn(7.dp.toPx(), size.width - 7.dp.toPx())
+                        // 4. Playhead Dot with crisp white ring
+                        val knobRadius = 8.dp.toPx()
+                        val knobX = (size.width * playedFraction).coerceIn(knobRadius, size.width - knobRadius)
+                        val knobCenter = Offset(knobX, size.height / 2f)
                         drawCircle(
                             color = trackPlayedColor,
-                            radius = 7.dp.toPx(),
-                            center = Offset(knobX, size.height / 2f)
+                            radius = knobRadius,
+                            center = knobCenter
+                        )
+                        drawCircle(
+                            color = Color.White,
+                            radius = knobRadius,
+                            center = knobCenter,
+                            style = Stroke(width = 1.5.dp.toPx())
                         )
                     }
 
@@ -1435,44 +1719,106 @@ private fun CastPlayerScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(formatTime(positionMs), color = BeamColors.InkSecondary, fontSize = 16.sp, fontFamily = FontFamily.Monospace)
-                        if (isNetworkStream && aheadSec > 0L) {
-                            Text(
-                                text = "Loaded +${aheadSec}s",
-                                color = BeamColors.InkMuted,
-                                fontSize = 16.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
+                        Text(
+                            text = "${formatTime(positionMs)} / ${formatTime(durationMs)}",
+                            color = BeamColors.InkPrimary,
+                            fontSize = 16.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Medium
+                        )
+                        if (isNetworkStream) {
+                            val loadedLabel = when {
+                                aheadSec > 0L && VideoCacheStore.isReady() -> "Loaded +${aheadSec}s · Cached"
+                                aheadSec > 0L -> "Loaded +${aheadSec}s"
+                                VideoCacheStore.isReady() -> "Disk Cache On"
+                                else -> ""
+                            }
+                            if (loadedLabel.isNotEmpty()) {
+                                Text(
+                                    text = loadedLabel,
+                                    color = BeamColors.InkSecondary,
+                                    fontSize = 16.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
                         }
-                        Text(formatTime(durationMs), color = BeamColors.InkSecondary, fontSize = 16.sp, fontFamily = FontFamily.Monospace)
                     }
                 }
 
+                // YouTube-style TV Control Strip (always shows Quality pill on videos!)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = null,
-                        tint = BeamColors.Accent,
-                        modifier = Modifier.size(26.dp)
-                    )
-                    Text(
-                        text = when {
-                            entry.mediaType == CastMediaType.PHOTO ->
-                                "OK: Slideshow · Left/Right: Previous/Next · Back: Hide/Exit"
-                            availableQualities.size > 1 ->
-                                "OK: Play/Pause · Left/Right: Seek · Up: Aspect · Down: Quality · Back: Hide"
-                            else ->
-                                "OK: Play/Pause · Left/Right: Seek 10s · Up: Aspect · Menu: Details · Back: Hide"
-                        },
-                        color = BeamColors.InkSecondary,
-                        fontSize = 16.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = null,
+                            tint = BeamColors.Accent,
+                            modifier = Modifier.size(26.dp)
+                        )
+                        Text(
+                            text = if (entry.mediaType == CastMediaType.PHOTO) {
+                                "OK: Slideshow · ◀▶ Prev/Next · Back: Exit"
+                            } else {
+                                "OK: Play · ◀▶ 10s"
+                            },
+                            color = BeamColors.InkSecondary,
+                            fontSize = 16.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (entry.mediaType == CastMediaType.VIDEO) {
+                        Spacer(Modifier.width(10.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(BeamColors.AccentSoft)
+                                    .border(1.dp, BeamColors.Accent.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Tune,
+                                    contentDescription = null,
+                                    tint = BeamColors.Accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "▼ Quality",
+                                    color = BeamColors.Accent,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(BeamColors.Surface2)
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = "▲ $aspectLabel",
+                                    color = BeamColors.InkPrimary,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

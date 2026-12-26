@@ -213,23 +213,27 @@ object VitronPermissionManager {
         val list = ArrayList<VitronPermissionItem>()
         val pkgUri = Uri.parse("package:${context.packageName}")
 
-        // ESSENTIAL 1: Phone-to-TV Typing (works on ALL Vitron TVs via Common -> Input Method!)
+        // ESSENTIAL 1: Phone-to-TV Typing (2-step Android IME setup: Enable first, then Switch!)
         val imeEnabled = isImeEnabled(context)
         val imeSelected = isImeSelected(context)
         val imeHint = when {
             imeSelected -> null
-            imeEnabled -> "Enabled! Tap 'Choose Keyboard' or pick BeamDeck TV Keyboard in TV Settings → Common → Input Method."
-            else -> "Open Keyboard Settings (or TV Settings → Common → Input Method) and select BeamDeck TV Keyboard."
+            imeEnabled -> "Step 2 of 2: BeamDeck Keyboard is enabled! Tap 'Switch Keyboard' and select BeamDeck TV Keyboard."
+            else -> "Step 1 of 2: Turn ON 'BeamDeck TV Keyboard' in Manage Keyboards first (it only appears in the switch list after turning it on)."
         }
         list.add(
             VitronPermissionItem(
                 id = VitronPermId.KEYBOARD_IME,
                 title = "Phone-to-TV Typing",
-                subtitle = "Lets your phone type and paste directly into YouTube, Browser, and search bars",
+                subtitle = if (!imeEnabled) {
+                    "Step 1: Enable BeamDeck TV Keyboard · Step 2: Switch to it"
+                } else {
+                    "Lets your phone type and paste directly into YouTube, Browser, and search bars"
+                },
                 isEssential = true,
                 isGranted = imeEnabled && imeSelected,
                 supportedByRom = true,
-                secondaryActionLabel = if (!imeSelected) "Choose Keyboard" else null,
+                secondaryActionLabel = if (imeEnabled && !imeSelected) "Switch Keyboard" else null,
                 guidanceHint = imeHint
             )
         )
@@ -397,14 +401,22 @@ object VitronPermissionManager {
                 if (activity != null && isImeEnabled(context) && !isImeSelected(context)) {
                     showInputMethodPicker(context)
                 } else {
+                    // Step 1: Land directly on Manage Virtual Keyboards so user can toggle BeamDeck TV Keyboard ON
                     val intents = listOf(
-                        Intent().setComponent(ComponentName("com.android.settings", "com.android.settings.Settings\$InputMethodAndLanguageSettingsActivity")),
+                        Intent().setComponent(ComponentName("com.android.settings", "com.android.settings.Settings\$AvailableVirtualKeyboardActivity")),
                         Intent().setComponent(ComponentName("com.android.tv.settings", "com.android.tv.settings.inputmethod.KeyboardActivity")),
                         Intent().setComponent(ComponentName("com.android.tv.settings", "com.android.tv.settings.system.KeyboardActivity")),
                         Intent(Settings.ACTION_INPUT_METHOD_SETTINGS),
+                        Intent().setComponent(ComponentName("com.android.settings", "com.android.settings.SubSettings"))
+                            .putExtra(":android:show_fragment", "com.android.settings.inputmethod.AvailableVirtualKeyboardFragment"),
+                        Intent().setComponent(ComponentName("com.android.settings", "com.android.settings.Settings\$InputMethodAndLanguageSettingsActivity")),
                         Intent().setComponent(ComponentName("com.android.settings", "com.android.settings.LanguageSettings"))
                     )
-                    val res = launchFirstWorking(context, intents, "Opened Keyboard Settings — choose BeamDeck TV Keyboard.")
+                    val res = launchFirstWorking(
+                        context,
+                        intents,
+                        "Turn ON 'BeamDeck TV Keyboard' under Manage Keyboards, then return and tap Switch Keyboard."
+                    )
                     if (!res.opened && activity != null) showInputMethodPicker(context) else res
                 }
             }

@@ -1163,51 +1163,48 @@ private fun NowPlayingCard(
             }
 
             if (cs.mediaType == CastMediaType.VIDEO) {
-                val hasQualityPicker = cs.availableQualities.size > 1
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    if (hasQualityPicker) {
-                        Row(
-                            modifier = Modifier
-                                .weight(1.2f)
-                                .height(36.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(BeamColors.AccentSoft)
-                                .border(1.dp, BeamColors.Accent, RoundedCornerShape(8.dp))
-                                .clickable { showQualitySheet = true }
-                                .padding(horizontal = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                Icons.Rounded.HighQuality,
-                                contentDescription = "Video Quality",
-                                tint = BeamColors.Accent,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(Modifier.width(3.dp))
-                            Text(
-                                text = cs.selectedQuality.ifBlank { "Auto" },
-                                color = BeamColors.Accent,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+                    Row(
+                        modifier = Modifier
+                            .weight(1.25f)
+                            .height(36.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(BeamColors.AccentSoft)
+                            .border(1.dp, BeamColors.Accent, RoundedCornerShape(8.dp))
+                            .clickable { showQualitySheet = true }
+                            .padding(horizontal = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            Icons.Rounded.HighQuality,
+                            contentDescription = "Quality & Buffer",
+                            tint = BeamColors.Accent,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(Modifier.width(3.dp))
+                        Text(
+                            text = cs.selectedQuality.ifBlank { "Auto" },
+                            color = BeamColors.Accent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                     val controls = listOf(
-                        Triple(Icons.Rounded.AspectRatio, "Aspect", "ASPECT_CYCLE") to 1.05f,
+                        Triple(Icons.Rounded.AspectRatio, "Aspect", "ASPECT_CYCLE") to 1.0f,
                         Triple(Icons.Rounded.Subtitles, "CC", "SUBTITLE_CYCLE") to 0.85f,
-                        Triple(Icons.Rounded.Info, "Info", "INFO_TOGGLE") to 0.9f
+                        Triple(Icons.Rounded.Info, "Stats", "INFO_TOGGLE") to 0.9f
                     )
                     controls.forEach { (item, w) ->
                         val (icon, label, action) = item
                         Row(
                             modifier = Modifier
-                                .weight(if (hasQualityPicker) w else 1f)
+                                .weight(w)
                                 .height(36.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(BeamColors.Surface2)
@@ -1238,8 +1235,9 @@ private fun NowPlayingCard(
                 val activeFraction = draggingFraction ?: liveFraction
                 val displayedPosMs = (activeFraction * cs.durationMs).toLong()
                 val bufferedAheadSec = ((cs.bufferedPositionMs - cs.positionMs).coerceAtLeast(0L) / 1000L)
-                val trackBaseColor = BeamColors.Surface3
-                val trackLoadedColor = BeamColors.InkSecondary.copy(alpha = 0.55f)
+                val isDark = BeamColors.isDark
+                val trackBaseColor = if (isDark) Color.White.copy(alpha = 0.20f) else BeamColors.Surface3
+                val trackLoadedColor = if (isDark) Color.White.copy(alpha = 0.52f) else BeamColors.InkSecondary.copy(alpha = 0.45f)
                 val trackPlayedColor = BeamColors.Accent
 
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -1266,7 +1264,7 @@ private fun NowPlayingCard(
                             Canvas(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(5.dp)
+                                    .height(6.dp)
                             ) {
                                 val radius = CornerRadius(size.height / 2f, size.height / 2f)
                                 drawRoundRect(
@@ -1374,31 +1372,43 @@ private fun NowPlayingCard(
         }
     }
 
-    if (showQualitySheet && cs.availableQualities.isNotEmpty()) {
+    if (showQualitySheet) {
+        val qualitiesList = cs.availableQualities.ifEmpty { listOf(cs.selectedQuality.ifBlank { "Original" }) }
+        val bufferOptions = listOf(
+            Triple("STANDARD", "Standard (Smooth)", "Pre-loads 25–90s + disk cache"),
+            Triple("ANTI_BUFFER", "Max Anti-Buffer", "Pre-loads 45–120s for slow Wi-Fi"),
+            Triple("FAST_START", "Fast Start", "Starts faster on strong Wi-Fi")
+        )
         ModalBottomSheet(
             onDismissRequest = { showQualitySheet = false },
             containerColor = BeamColors.Surface1,
             contentColor = BeamColors.InkPrimary
         ) {
             Column(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(androidx.compose.foundation.rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = "Video Quality",
+                    text = "Quality & Buffering",
                     color = BeamColors.InkPrimary,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "Auto picks smooth HD and steps down automatically if your Wi-Fi slows down.",
+                    text = if (qualitiesList.size > 1) {
+                        "Pick Auto to adapt automatically, or choose a fixed resolution."
+                    } else {
+                        "This video source provides one resolution. Use Buffering Mode below to eliminate stutter."
+                    },
                     color = BeamColors.InkSecondary,
                     fontSize = 13.sp,
                     lineHeight = 18.sp
                 )
-                Spacer(Modifier.height(4.dp))
-                cs.availableQualities.forEach { q ->
-                    val selected = q.equals(cs.selectedQuality, ignoreCase = true)
+                qualitiesList.forEach { q ->
+                    val selected = q.equals(cs.selectedQuality, ignoreCase = true) || qualitiesList.size == 1
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1411,7 +1421,9 @@ private fun NowPlayingCard(
                                 RoundedCornerShape(11.dp)
                             )
                             .clickable {
-                                client.sendCastQuality(q)
+                                if (qualitiesList.size > 1) {
+                                    client.sendCastQuality(q)
+                                }
                                 showQualitySheet = false
                             }
                             .padding(horizontal = 14.dp),
@@ -1419,7 +1431,7 @@ private fun NowPlayingCard(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = q,
+                            text = if (q.equals("Original", ignoreCase = true) && cs.height > 0) "Original (${cs.height}p)" else q,
                             color = if (selected) BeamColors.Accent else BeamColors.InkPrimary,
                             fontSize = 15.sp,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
@@ -1428,12 +1440,59 @@ private fun NowPlayingCard(
                             text = when {
                                 selected -> "Active"
                                 q.equals("Auto", ignoreCase = true) -> "Recommended"
-                                q.equals("Original", ignoreCase = true) -> "Full source file"
-                                else -> "Tap to switch"
+                                q.equals("Original", ignoreCase = true) -> "Full source"
+                                else -> "Switch"
                             },
                             color = if (selected) BeamColors.Accent else BeamColors.InkMuted,
                             fontSize = 12.sp
                         )
+                    }
+                }
+
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Buffering Mode (Disk Cache Always On)",
+                    color = BeamColors.InkPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                bufferOptions.forEach { (id, label, desc) ->
+                    val active = cs.bufferMode.equals(id, ignoreCase = true)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(if (active) BeamColors.AccentSoft else BeamColors.Surface2)
+                            .border(
+                                1.dp,
+                                if (active) BeamColors.Accent else BeamColors.Surface3,
+                                RoundedCornerShape(11.dp)
+                            )
+                            .clickable {
+                                client.sendCastBufferMode(id)
+                                showQualitySheet = false
+                            }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = label,
+                                color = if (active) BeamColors.Accent else BeamColors.InkPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
+                            )
+                            Text(
+                                text = desc,
+                                color = BeamColors.InkSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
+                        if (active) {
+                            Spacer(Modifier.width(8.dp))
+                            Text("Active", color = BeamColors.Accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
                 Spacer(Modifier.height(16.dp))

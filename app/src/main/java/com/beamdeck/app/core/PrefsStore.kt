@@ -214,6 +214,11 @@ class PrefsStore(context: Context) {
         get() = prefs.getString(KEY_DISMISSED_UPDATE_TAG, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_DISMISSED_UPDATE_TAG, value).apply()
 
+    /** "STANDARD" (25-90s buffer), "ANTI_BUFFER" (45-120s extra cushion), or "FAST_START" (10-45s). */
+    var streamBufferMode: String
+        get() = prefs.getString(KEY_STREAM_BUFFER_MODE, "STANDARD").orEmpty().ifBlank { "STANDARD" }
+        set(value) = prefs.edit().putString(KEY_STREAM_BUFFER_MODE, value).apply()
+
     private fun generatePin(): String {
         val rng = SecureRandom()
         return (1000 + rng.nextInt(9000)).toString()
@@ -246,5 +251,6 @@ class PrefsStore(context: Context) {
         private const val KEY_RECENT_TEXTS = "recent_texts"
         private const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
         private const val KEY_DISMISSED_UPDATE_TAG = "dismissed_update_tag"
+        private const val KEY_STREAM_BUFFER_MODE = "stream_buffer_mode"
     }
 }

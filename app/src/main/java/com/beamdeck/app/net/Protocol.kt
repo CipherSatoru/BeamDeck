@@ -68,6 +68,7 @@ data class CastPlaybackState(
     val selectedQuality: String = "Auto",
     val availableQualities: List<String> = emptyList(),
     val isNetworkStream: Boolean = false,
+    val bufferMode: String = "STANDARD",
     val errorMessage: String? = null
 ) {
     val qualityBadgePlain: String
@@ -338,6 +339,7 @@ object ProtocolJson {
         put("selectedQuality", c.selectedQuality)
         put("availableQualities", JSONArray().apply { c.availableQualities.forEach { put(it) } })
         put("isNetworkStream", c.isNetworkStream)
+        put("bufferMode", c.bufferMode)
         if (c.errorMessage != null) put("errorMessage", c.errorMessage)
     }
 
@@ -365,6 +367,7 @@ object ProtocolJson {
             selectedQuality = obj.optString("selectedQuality", "Auto").ifBlank { "Auto" },
             availableQualities = qualities,
             isNetworkStream = obj.optBoolean("isNetworkStream", false),
+            bufferMode = obj.optString("bufferMode", "STANDARD").ifBlank { "STANDARD" },
             errorMessage = obj.optString("errorMessage").takeIf { it.isNotEmpty() }
         )
     }

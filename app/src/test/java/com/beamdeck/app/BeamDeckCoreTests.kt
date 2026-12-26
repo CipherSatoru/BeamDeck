@@ -258,6 +258,21 @@ class BeamDeckCoreTests {
         assertEquals("720p", variants[1].label)
         assertEquals("360p", variants[2].label)
         assertTrue(variants[0].url.contains("itag=37"))
+
+        // Double-escaped JSON unicode (\\u003d / \\u0026) + itag 38 (1440p) + url_encoded_fmt_stream_map fallback
+        val doubleEscaped = "38|https://r2.googlevideo.com/v38\\\\u0026itag\\\\u003d38,59|https://r2.googlevideo.com/v59\\\\u0026itag\\\\u003d59"
+        val v2 = com.beamdeck.app.cast.GoogleDriveResolver.parseFmtStreamMap(doubleEscaped)
+        assertEquals(2, v2.size)
+        assertEquals("1440p", v2[0].label)
+        assertEquals("480p", v2[1].label)
+        assertTrue(v2[0].url.contains("itag=38"))
+
+        val urlEncodedMap = "itag=22&url=https%3A%2F%2Fr3.googlevideo.com%2Fvideoplayback%3Fid%3Dabc%26itag%3D22,itag=18&url=https%3A%2F%2Fr3.googlevideo.com%2Fvideoplayback%3Fid%3Dabc%26itag%3D18"
+        val v3 = com.beamdeck.app.cast.GoogleDriveResolver.parseFmtStreamMap(urlEncodedMap)
+        assertEquals(2, v3.size)
+        assertEquals("720p", v3[0].label)
+        assertEquals("360p", v3[1].label)
+        assertTrue(v3[0].url.startsWith("https://r3.googlevideo.com/videoplayback"))
     }
 
     @Test
@@ -313,12 +328,14 @@ class BeamDeckCoreTests {
             height = 1080,
             selectedQuality = "720p",
             availableQualities = listOf("Auto", "Original", "1080p", "720p", "360p"),
+            bufferMode = "ANTI_BUFFER",
             isNetworkStream = true
         )
         val decoded = ProtocolJson.decodeCastState(ProtocolJson.encodeCastState(state))
         assertEquals(95_000L, decoded.bufferedPositionMs)
         assertEquals("720p", decoded.selectedQuality)
         assertEquals(listOf("Auto", "Original", "1080p", "720p", "360p"), decoded.availableQualities)
+        assertEquals("ANTI_BUFFER", decoded.bufferMode)
         assertTrue(decoded.isNetworkStream)
         assertEquals("1080p · Stream", decoded.qualityBadgePlain)
     }

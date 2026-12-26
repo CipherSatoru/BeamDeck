@@ -191,6 +191,7 @@
         <!-- BeamDeck TV Virtual Keyboard (InputMethodService) -->
         <service
             android:name=".tv.BeamDeckImeService"
+            android:enabled="true"
             android:exported="true"
             android:label="@string/ime_name"
             android:permission="android.permission.BIND_INPUT_METHOD">

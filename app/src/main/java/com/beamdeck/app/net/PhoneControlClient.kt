@@ -384,6 +384,10 @@ class PhoneControlClient(
         sendCastControl("SET_QUALITY", valueStr = quality)
     }
 
+    fun sendCastBufferMode(mode: String) {
+        sendCastControl("SET_BUFFER_MODE", valueStr = mode)
+    }
+
     fun sendMirrorStart(url: String, deviceName: String, qualityLabel: String) {
         sendAsync(JSONObject().apply {
             put("type", "MIRROR_START")
