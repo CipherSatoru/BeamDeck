@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.BeamDeck" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">#0D0E11</item>
+        <item name="android:colorBackground">#0D0E11</item>
+        <item name="android:statusBarColor">#0D0E11</item>
+        <item name="android:navigationBarColor">#0D0E11</item>
+    </style>
+
+    <style name="Theme.BeamDeck.Fullscreen" parent="Theme.BeamDeck">
+        <item name="android:windowFullscreen">true</item>
+    </style>
+</resources>

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Monochrome status-bar glyph matching BeamDeck architectural 'B' mark -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M4.5,3h3.2c0.8,0 1.4,0.6 1.4,1.4v15.2c0,0.8 -0.6,1.4 -1.4,1.4H4.5c-0.8,0 -1.4,-0.6 -1.4,-1.4V4.4C3.1,3.6 3.7,3 4.5,3z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M11.4,3h8.1c0.9,0 1.6,0.7 1.6,1.6v5.2c0,0.9 -0.7,1.6 -1.6,1.6h-8.1c-0.9,0 -1.6,-0.7 -1.6,-1.6V4.6C9.8,3.7 10.5,3 11.4,3zM12.8,5.8v2.8h5.3V5.8H12.8z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M11.4,13h8.1c0.9,0 1.6,0.7 1.6,1.6v4.8c0,0.9 -0.7,1.6 -1.6,1.6h-8.1c-0.9,0 -1.6,-0.7 -1.6,-1.6v-4.8C9.8,13.7 10.5,13 11.4,13z" />
+</vector>

@@ -1,0 +1,29 @@
+# Build outputs & Gradle cache
+.gradle/
+.kotlin/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Signing keys & secrets (NEVER commit)
+keystore/
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+local.properties
+
+# Built APKs & bundles
+*.apk
+*.aab
+*.idsig
+
+# IDE & OS metadata
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+*.swp

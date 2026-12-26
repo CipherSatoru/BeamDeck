@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BeamDeck</string>
+    <string name="ime_name">BeamDeck TV Keyboard</string>
+    <string name="ime_subtype_label">Phone Typing (BeamDeck)</string>
+    <string name="accessibility_service_label">BeamDeck TV Remote</string>
+    <string name="accessibility_service_description">Lets your phone navigate TV menus, use Back/Home, and type into apps that do not open the BeamDeck keyboard automatically. Works 100% locally on your home Wi-Fi.</string>
+</resources>
